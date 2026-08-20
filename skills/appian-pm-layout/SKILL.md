@@ -5,53 +5,64 @@ description: Use when creating or editing Appian process models headlessly (MCP/
 
 # Appian Process Model Layout
 
-> **STATUS: DRAFT — untested.** Baseline failure is documented (blind coordinate placement produced overlapping nodes and arbitrary spacing on HomeDev, 2026-08-17/18: an End node placed on top of an XOR, loop-backs crossing the main flow). The GREEN/REFACTOR test loop has not run yet — see *Testing plan* at the bottom before trusting or editing this skill.
-
 ## Overview
 
-Headless PM building gives no visual feedback: the API accepts any coordinates, and the Process Modeler is where humans will actually read the model. **Layout is part of the deliverable.** The fix is a three-part discipline: *place by convention, verify visually, fix by coordinates only.*
+Headless PM building gives no visual feedback: the API accepts any coordinates, and the Process Modeler is where humans will actually read the model. **Layout is part of the deliverable.** The discipline: *place by convention, lint before you publish, verify visually, fix by coordinates only.*
 
 ## When to use
 
 - Before the first `createProcessModelNode` call on any model — read the conventions first.
 - After any batch of node adds/moves — run the verification loop before declaring done.
-- When inserting nodes into an **existing** model (highest mess risk — match its established grid).
+- When inserting nodes into an **existing** model (highest mess risk — make room, never squeeze).
 
 Not for: interface layout (different world), or models a human is actively editing in the Modeler (locks — see cautions).
 
 ## The loop
 
-1. **Place by convention** — see [references/layout-conventions.md](references/layout-conventions.md) (grid pitch, row bands, branch offsets, loop-back routing).
-2. **Local render (fast check)** — `scripts/render_pm.py nodes.json` draws the graph from `listProcessModelNodes` output and prints warnings: overlaps, connectors passing through nodes, leftward (backtracking) connectors. Iterate here; it is instant and needs no browser.
-3. **Browser screenshot (ground truth)** — open the model in the Modeler and screenshot it. Prefer **Claude-in-Chrome** (rides the user's live SSO session — Playwright needs auth plumbing). The `_rest.url` from `getProcessModel` opens the object in /design.
-4. **Fix via MCP** — `updateProcessModelNode` with `coordinates` only. Re-render / re-screenshot. Repeat until clean.
+1. **Plan by convention** — [references/layout-conventions.md](references/layout-conventions.md): 28px grid (mandatory — the Modeler silently snaps off-grid coordinates on open), 140px pitch, row bands, branch offsets, loop-back routing, insertion = shift downstream nodes right.
+2. **Pre-flight lint** — write your *planned* node list as JSON and run `scripts/render_pm.py plan.json` **before the first server write**. Every MCP save publishes a PM version; catch collisions before publishing them, not after.
+3. **Apply via MCP** — follow the *Insertion write order* in the conventions file: move downstream nodes first, create new nodes fully wired where possible, repoint the upstream node last. Coordinate-only `updateProcessModelNode` calls preserve connections. API asymmetry: `createProcessModelNode` takes `id`; `updateProcessModelNode` takes `nodeId`.
+4. **Post-change lint** — run `render_pm.py` on the actual `listProcessModelNodes` output. ERROR lines (exit 1) are real defects: overlap, off-grid, node sitting on a flow corridor, flows overlapping or crossing, gateway merge, orphan start. Fix them.
+5. **Browser screenshot (ground truth)** — open the model in the Process Modeler and screenshot it. Navigate via /design → Objects → search the PM name → click (the Modeler opens at `…/suite/process/startdesigner.none?idToOpen=<id>`; the opaque `_rest.url` token from `getProcessModel` may fail with "Unknown URL Path"). Claude-in-Chrome or Playwright riding the user's signed-in SSO session both work — the user handles any 2FA.
+6. **Fix via MCP** — `updateProcessModelNode` with `coordinates` only. Re-lint / re-screenshot until clean.
 
 ## Cautions (non-negotiable)
 
-- **Look, don't touch, close promptly.** Opening a PM in the Modeler for *editing* takes a lock that collides with MCP saves. The browser step is view-only; close the tab when done.
-- **Reload before every screenshot.** Every MCP save publishes a new version; a stale tab critiques an old layout.
+- **The Modeler opens in EDIT mode** ("[Editing Model]" in the title) and takes a lock that collides with MCP saves. Look, don't touch, and close the tab as soon as the screenshot is taken.
+- **Re-open before every screenshot.** Every MCP save publishes a new version; a stale Modeler tab critiques an old layout.
 - **Never create event nodes via MCP** (timer/receive-message) — the PM becomes un-openable in the Modeler and the whole visual loop dies. Events are human-in-/design work.
 
-## Quick reference
+## Quick reference (geometry measured on 26.6)
 
 | Check | Pass condition |
 |---|---|
-| Overlap | No two node boxes within one cell of each other |
+| Grid | Every coordinate a multiple of 28 (else the Modeler moves it on open) |
+| Anchor | Coordinate = **icon center**; footprint ≈ 120w × (icon/2+41) below, labels included |
+| Spacing | Same band ≥ 112px apart (140 standard); stacked bands ≥ 84px (112 standard) |
 | Flow direction | Main path reads left → right on one row band |
-| Branches | Each parallel/decision branch on its own row band |
-| Loop-backs | Routed on a band above/below the main flow, entering via a Join script task (gateways cannot merge) |
-| Ends | Rightmost, or directly below the gateway that reaches them |
-| Insertions | Neighbors nudged to keep pitch; never squeeze a node into a half-gap |
+| Flow corridors | Every connection's L-corridor (straight, or one elbow: horizontal exit turns at the *target's* x, vertical exit at the *source's* x) is free of nodes; no two flows share a segment; no flows cross. The router is **node-blind** — placement is the only defense |
+| Gateway fans | One side per flow: in left, happy path right, second branch directly **below** (same column), third directly **above**; 4+ outflows → chain a second gateway |
+| Branches | Each decision/parallel branch on its own row band; gateways get full pitch both sides |
+| Rejoins | Each incoming flow on its own side (left / bottom / top); two flows into one side render as one line |
+| Loop-backs | Own band below/above; into a **Join script task** if re-entering ahead of a gateway |
+| Ends | Rightmost on their band, or a full band below the gateway that terminates; never in another flow's vertical corridor column |
+| Insertions | Shift downstream nodes right one pitch; never place into a half-gap |
 
-## Common mistakes
+## Common mistakes (all observed in baseline testing)
 
-- Reusing one y-value for everything → gateways and their targets collide.
-- Placing an inserted node at the midpoint of a full-pitch gap → sub-pitch crowding; move the downstream nodes right instead.
-- Screenshotting before reload → "fixing" a layout that is already fixed.
+| Rationalization | Reality |
+|---|---|
+| "Put it at the midpoint of the gap — tight but legible" | 120px labels in a 70px half-gap overlap. It reads as one smeared blob. |
+| "Moving downstream nodes publishes extra versions — minimize churn" | Coordinate-only saves are cheap. A version that renders overlapped is worse than three that render clean. |
+| "A human can slide nodes over in /design later" | The human in /design is the *audience*, not the cleanup crew. Ship it readable. |
+| "The loop-back will draw a clean rectangle" (unverified) | You cannot know what a connector does without the lint + screenshot. Elbow routing is real but crowding still breaks it. |
+| Reusing one y for everything | Gateways and their branch targets collide; branches need their own bands. |
+| "Both branches below the gateway — symmetrical and tidy" | A below-*right* branch wants the gateway's RIGHT side (dominant axis), same as the happy path. The Modeler bumps one flow unpredictably and overlaps the other. One side per flow: below, above, right. |
+| "Lining the branch target up under a downstream node looks aligned" | The flow's vertical corridor at the target's column passes *under* that downstream node — the flow renders beneath it and appears to leave the wrong node (observed live: "Parse Results" atop the give-up flow). |
+| "The Modeler will route around nodes" | It won't. The router is node-blind (verified) — it draws flows straight underneath nodes. Placement is the only defense. |
 
-## Testing plan (for the session building this out)
+## Status
 
-1. **RED re-check**: have a fresh agent (without this skill) add a 3-node loop to a copy-scale test PM; capture the layout it produces.
-2. **GREEN**: same task with this skill loaded; verify conventions applied and the loop run (render warnings → zero; screenshot clean).
-3. **Calibrate `render_pm.py`**: node box size / coordinate anchor are approximations — compare one real Modeler screenshot against the SVG and adjust `NODE_W/NODE_H/anchor`.
-4. **REFACTOR**: fold whatever the test agent got wrong back into the conventions file.
+Tested 2026-08-19 against a live Appian 26.6 environment. RED: baseline agent squeezed an XOR into a half-gap (2 overlaps + label collision in the Modeler). GREEN (draft skill) and VERIFY (this version, fresh agent): downstream shifted one pitch, zero lint errors first pass, Modeler-clean screenshots. Script geometry calibrated against the Modeler DOM at zoom 100%; lint scores 0 errors on a clean hand-built 13-node PM and 4 real errors on the RED result.
+
+Flow-readability refinement 2026-08-19: a real PM built with the earlier skill version rendered a gateway branch *underneath* a main-band node (untraceable path) — the earlier lint passed it. The connector routing model was calibrated from the live Modeler rendering (dominant-axis exit sides, node-blind router, one-anchor-per-side bumping) and the lint gained NODE-ON-FLOW / FLOW-OVERLAP / FLOW-CROSS: the failing PM now lints 5 errors, and its corrected layout (branches above/below the gateway in its own column) lints 0 and renders clean.
