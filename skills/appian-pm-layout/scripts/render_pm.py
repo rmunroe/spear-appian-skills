@@ -37,11 +37,22 @@ ROUTING MODEL (calibrated against Modeler renderings, 26.6):
   same side, the Modeler bumps one to another side with an up-and-over
   dogleg you cannot predict. The lint flags the underlying conflict
   (FLOW-OVERLAP) instead of simulating the bump.
+- Near-tie diagonals (|dx| close to |dy|) are UNPREDICTABLE: the router
+  has been observed taking either L-route and even a Z-route (three
+  segments with a mid-gap crossbar) that threaded through the straight
+  corridor between two aligned nodes, entangling their flow. Prefer
+  exact alignment (straight flows); a necessary diagonal should have one
+  clearly dominant axis.
 
 CHECKS
 ERROR (exit 1):
   OVERLAP        effective node footprints collide
   OFF-GRID       coordinate not a multiple of 28 (Modeler will move it)
+  STAIR-STEP     a run continues in the same direction but the next node
+                 is offset a band/column — the connector doglegs mid-run
+                 where the process does not turn. Keep nodes of a
+                 same-direction run exactly aligned (straight flows);
+                 corners belong only where the flow genuinely turns
   NODE-ON-FLOW   a node sits on another flow's corridor — the flow renders
                  underneath the node and its arrow direction is unreadable
   FLOW-OVERLAP   two flows share a line segment (also fired when two flows
@@ -56,6 +67,14 @@ ERROR (exit 1):
 INFO (reported, no exit code):
   TIGHT          same-band neighbors closer than the 140px pitch
                  (long names may collide; 112 is the observed minimum)
+  SHARED-END     an End node collects 2+ flows and at least one needs a
+                 corner — separate End nodes per terminal path are
+                 preferred (a shared End invites corner routes that steal
+                 corridors and overlap; Ends are cheap)
+  AMBIG-DIAGONAL a corner flow with no clearly dominant axis — the
+                 router's choice is unpredictable (either L, or a Z);
+                 align the nodes or grow the dominant delta, then verify
+                 the screenshot
 """
 import json
 import sys
@@ -71,7 +90,7 @@ EVENT_TYPES = {"core.0", "core.1"}
 
 def icon_size(n):
     t = n.get("type", "")
-    if t in EVENT_TYPES:
+    if t in EVENT_TYPES or t.startswith("event."):
         return 28, 28
     if t in GATEWAY_TYPES:
         return 34, 34
@@ -246,6 +265,51 @@ def main():
                     f"column/band"
                 )
 
+    def seg_dir(p, q):
+        (x1, y1), (x2, y2) = p, q
+        return ((x2 > x1) - (x2 < x1), (y2 > y1) - (y2 < y1))
+
+    straight_in = {}      # node id -> directions of straight incoming flows
+    for src, dst, _l, route in arrows:
+        if route and len(route) == 2:
+            straight_in.setdefault(dst["id"], set()).add(seg_dir(*route))
+
+    for idx, (src, dst, _l, route) in enumerate(arrows):
+        if route is None or len(route) == 2:
+            continue
+        (sx, sy), (tx, ty) = src["coordinates"], dst["coordinates"]
+        if seg_dir(route[0], route[1]) in straight_in.get(src["id"], ()):
+            bad_flows.add(idx)
+            errors.append(
+                f"STAIR-STEP: the run through node {src['id']} "
+                f"'{node_name(src)}' continues in the same direction but "
+                f"node {dst['id']} '{node_name(dst)}' is offset "
+                f"({tx - sx:+},{ty - sy:+}) — keep same-direction runs "
+                f"exactly aligned (straight flows); put turns at nodes, "
+                f"never mid-run"
+            )
+        dx, dy = abs(tx - sx), abs(ty - sy)
+        if dx and dy and max(dx, dy) < 1.5 * min(dx, dy):
+            infos.append(
+                f"AMBIG-DIAGONAL: flow {src['id']}->{dst['id']} has no "
+                f"clearly dominant axis ({dx}x{dy}) — the router may take "
+                f"either L-route or a Z; prefer aligning the nodes, and "
+                f"verify the screenshot"
+            )
+
+    for n in nodes:
+        if n.get("type") != "core.1":
+            continue
+        inc = [a for a in arrows if a[1]["id"] == n["id"] and a[3]]
+        corners = sum(1 for a in inc if len(a[3]) > 2)
+        if len(inc) > 1 and corners:
+            infos.append(
+                f"SHARED-END: End node {n['id']} collects {len(inc)} flows "
+                f"({corners} via corners) — separate End nodes per terminal "
+                f"path are preferred; an End directly in line with its "
+                f"final node beats a shared one"
+            )
+
     for i in range(len(arrows)):
         for j in range(i + 1, len(arrows)):
             si, di, _li, ri = arrows[i]
@@ -321,7 +385,7 @@ def main():
                 f'<path d="M{x},{y - ih/2} L{x + iw/2},{y} L{x},{y + ih/2} '
                 f'L{x - iw/2},{y} z" fill="#fff3cd" stroke="#b8860b"/>'
             )
-        elif t in EVENT_TYPES:
+        elif t in EVENT_TYPES or t.startswith("event."):
             svg.append(
                 f'<circle cx="{x}" cy="{y}" r="{iw/2}" fill="#d4edda" '
                 'stroke="#456" stroke-width="2"/>'
